@@ -369,6 +369,38 @@ const SOURCES = {
     },
     async resolve(q) { return q.ref; }
   },
+  // Wikimedia Commons: прямые аудиофайлы с проверяемыми свободными лицензиями.
+  commons: {
+    async search(query) {
+      const params = new URLSearchParams({
+        action: 'query', format: 'json', origin: '*',
+        generator: 'search', gsrsearch: `${query} filetype:audio`,
+        gsrnamespace: '6', gsrlimit: '30',
+        prop: 'imageinfo', iiprop: 'url|mime|extmetadata'
+      });
+      const response = await fetch(`https://commons.wikimedia.org/w/api.php?${params}`);
+      if (!response.ok) throw new Error('Wikimedia Commons не ответил на поиск');
+      const data = await response.json();
+      const pages = Object.values(data.query?.pages || {});
+      const allowed = /^(CC0|CC BY|CC BY-SA|Public domain)/i;
+      return pages.map(page => {
+        const info = page.imageinfo?.[0];
+        const meta = info?.extmetadata || {};
+        const license = meta.LicenseShortName?.value || '';
+        const mime = info?.mime || '';
+        if (!info?.url || !mime.startsWith('audio/') || !allowed.test(license)) return null;
+        const artist = (meta.Artist?.value || '').replace(/<[^>]*>/g, '').trim();
+        return {
+          source: 'commons', ref: info.url, preview: info.url,
+          artist: artist || 'Неизвестный исполнитель',
+          title: page.title.replace(/^File:/, '').replace(/\.[^.]+$/, ''),
+          cover: '', license,
+          licenseUrl: meta.LicenseUrl?.value || 'https://commons.wikimedia.org/wiki/Commons:Licensing'
+        };
+      }).filter(Boolean);
+    },
+    async resolve(q) { return q.ref; }
+  },
   url: { async resolve(q) { return q.ref; } },
   file: {
     async resolve(q) {
@@ -933,7 +965,7 @@ function bindSeg(id, onPick) {
     onPick(b.dataset.v);
   });
 }
-const SRC_TABS = [["itunes", "Apple Music"], ["deezer", "Deezer"], ["archive", "Бесплатная музыка"], ["yandex", "Яндекс Музыка"], ["url", "Ссылка на аудио"], ["file", "Файл с устройства"]];
+const SRC_TABS = [["itunes", "Apple Music"], ["deezer", "Deezer"], ["archive", "Internet Archive"], ["commons", "Wikimedia Commons"], ["yandex", "Яндекс Музыка"], ["url", "Ссылка на аудио"], ["file", "Файл с устройства"]];
 
 function renderEditor() {
   const qz = quizById(state.editId); if (!qz) return go("home");
@@ -1148,14 +1180,14 @@ function renderAddPane(qz) {
     };
     return;
   }
-  if (editorTab === "itunes" || editorTab === "deezer" || editorTab === "archive") {
+  if (editorTab === "itunes" || editorTab === "deezer" || editorTab === "archive" || editorTab === "commons") {
     pane.innerHTML = `
       <form class="row" id="sForm">
         <input class="grow" type="text" id="sQ" placeholder="Исполнитель или название, например «Земфира Искала»" autocomplete="off">
         ${editorTab === "itunes" ? `<select id="sCountry" style="width:auto">${["US","RU","FI","DE","GB","KZ","UA"].map(c => `<option ${c === (localStorageGet("melodika.country") || "US") ? "selected" : ""}>${c}</option>`).join("")}</select>` : ""}
         <button class="btn gold">Найти</button>
       </form>
-      <p class="hint" style="margin-top:8px">${editorTab === "itunes" ? "Каталог Apple: 30-секундные фрагменты. Страна влияет на набор треков." : editorTab === "deezer" ? "Каталог Deezer: 30-секундные фрагменты. В некоторых странах Deezer недоступен." : "Полные аудиозаписи из Internet Archive. Показываются материалы с лицензиями CC0, CC BY/SA или public domain; доступность зависит от каталога."}</p>
+      <p class="hint" style="margin-top:8px">${editorTab === "itunes" ? "Каталог Apple: 30-секундные фрагменты. Страна влияет на набор треков." : editorTab === "deezer" ? "Каталог Deezer: 30-секундные фрагменты. В некоторых странах Deezer недоступен." : editorTab === "commons" ? "Полные аудиофайлы Wikimedia Commons. В выдаче — файлы с лицензиями CC0, CC BY/SA или public domain." : "Полные аудиозаписи из Internet Archive. Показываются материалы с лицензиями CC0, CC BY/SA или public domain; доступность зависит от каталога."} ${editorTab === "archive" || editorTab === "commons" ? `Также можно открыть <a href="https://zaycev.net/" target="_blank" rel="noopener">Zaycev.net</a> отдельно; для добавления в квиз используйте прямую ссылку на аудиофайл во вкладке «Ссылка на аудио», если сайт её предоставляет.` : ""}</p>
       <div class="results" id="sRes"></div>`;
     $("#sForm").onsubmit = async e => {
       e.preventDefault();
@@ -1165,13 +1197,13 @@ function renderAddPane(qz) {
       const res = $("#sRes"); res.innerHTML = `<p class="hint">Ищем…</p>`;
       try {
         const items = await SOURCES[editorTab].search(q, country);
-        if (!items.length) { res.innerHTML = `<p class="hint">${editorTab === "archive" ? "Не найдено подходящих полных записей с поддерживаемой свободной лицензией. Попробуйте другой запрос." : "Ничего не нашлось. Попробуйте написать имя исполнителя иначе или выбрать другую страну."}</p>`; return; }
+        if (!items.length) { res.innerHTML = `<p class="hint">${(editorTab === "archive" || editorTab === "commons") ? "Не найдено подходящих полных аудиозаписей с поддерживаемой свободной лицензией. Попробуйте другой запрос." : "Ничего не нашлось. Попробуйте написать имя исполнителя иначе или выбрать другую страну."}</p>`; return; }
         res.innerHTML = "";
         items.forEach(t => {
           const div = document.createElement("div");
           div.innerHTML = trackRow(t, `<button class="btn icon" title="Прослушать" data-p>▶</button><button class="btn gold sm" data-add>Добавить</button>`);
           const row = div.firstElementChild;
-          row.querySelector("[data-p]").onclick = ev => previewToggle(t.preview, ev.currentTarget, 0, editorTab === "archive" ? 0 : 30);
+          row.querySelector("[data-p]").onclick = ev => previewToggle(t.preview, ev.currentTarget, 0, (editorTab === "archive" || editorTab === "commons") ? 0 : 30);
           row.querySelector("[data-add]").onclick = () => { const { preview, ...rest } = t; addQuestion(qz, rest); };
           res.appendChild(row);
         });
@@ -1268,7 +1300,7 @@ function renderQList(qz) {
     if (q.timer) bits.push(`${q.timer} с на ответ`);
     const nOpts = (optionsFor(qz, q) || []).length;
     bits.push(nOpts ? `${nOpts} ${plural(nOpts, "вариант", "варианта", "вариантов")} ответа` : "без вариантов, отвечают вслух");
-    const srcName = { itunes: "Apple", deezer: "Deezer", archive: "Internet Archive", yandex: "Яндекс", url: "ссылка", file: "файл" }[q.source];
+    const srcName = { itunes: "Apple", deezer: "Deezer", archive: "Internet Archive", commons: "Wikimedia Commons", yandex: "Яндекс", url: "ссылка", file: "файл" }[q.source];
     const el = document.createElement("div");
     el.className = "qrow" + (q.mat?.status === "explicit" ? " flagged" : "");
     el.innerHTML = `
