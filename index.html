@@ -332,6 +332,43 @@ const SOURCES = {
       return d.preview;
     }
   },
+  // Internet Archive: полные аудиофайлы с разрешёнными лицензиями (CC0, CC BY/SA, public domain).
+  archive: {
+    async search(query) {
+      const params = new URLSearchParams({
+        q: `mediatype:audio AND (${query})`,
+        'fl[]': 'identifier,title,creator,licenseurl',
+        rows: '30', page: '1', output: 'json'
+      });
+      const response = await fetch(`https://archive.org/advancedsearch.php?${params}`);
+      if (!response.ok) throw new Error('Internet Archive не ответил на поиск');
+      const data = await response.json();
+      const docs = data.response?.docs || [];
+      const allowed = u => /creativecommons\.org\/(licenses\/(by|by-sa)\/|publicdomain\/)|creativecommons\.org\/publicdomain\/zero\//i.test(u || '');
+      const candidates = docs.filter(x => x.identifier && allowed(x.licenseurl));
+      const tracks = await Promise.all(candidates.slice(0, 12).map(async item => {
+        try {
+          const r = await fetch(`https://archive.org/metadata/${encodeURIComponent(item.identifier)}`);
+          if (!r.ok) return null;
+          const meta = await r.json();
+          const files = (meta.files || []).filter(f => /^(mp3|vbr mp3|ogg vorbis)$/i.test(f.format || '') && f.name && !f.name.includes('__ia_thumb'));
+          files.sort((a, b) => ((b.format || '').toLowerCase() === 'mp3' ? 1 : 0) - ((a.format || '').toLowerCase() === 'mp3' ? 1 : 0) || (+b.size || 0) - (+a.size || 0));
+          const file = files[0];
+          if (!file) return null;
+          const path = file.name.split('/').map(encodeURIComponent).join('/');
+          const url = `https://archive.org/download/${encodeURIComponent(item.identifier)}/${path}`;
+          return {
+            source: 'archive', ref: url, preview: url,
+            artist: Array.isArray(item.creator) ? item.creator.join(', ') : (item.creator || 'Неизвестный исполнитель'),
+            title: item.title || file.name.split('/').pop(), cover: '', license: item.licenseurl,
+            archiveId: item.identifier
+          };
+        } catch { return null; }
+      }));
+      return tracks.filter(Boolean);
+    },
+    async resolve(q) { return q.ref; }
+  },
   url: { async resolve(q) { return q.ref; } },
   file: {
     async resolve(q) {
@@ -896,7 +933,7 @@ function bindSeg(id, onPick) {
     onPick(b.dataset.v);
   });
 }
-const SRC_TABS = [["itunes", "Apple Music"], ["deezer", "Deezer"], ["yandex", "Яндекс Музыка"], ["url", "Ссылка на аудио"], ["file", "Файл с устройства"]];
+const SRC_TABS = [["itunes", "Apple Music"], ["deezer", "Deezer"], ["archive", "Бесплатная музыка"], ["yandex", "Яндекс Музыка"], ["url", "Ссылка на аудио"], ["file", "Файл с устройства"]];
 
 function renderEditor() {
   const qz = quizById(state.editId); if (!qz) return go("home");
@@ -1111,14 +1148,14 @@ function renderAddPane(qz) {
     };
     return;
   }
-  if (editorTab === "itunes" || editorTab === "deezer") {
+  if (editorTab === "itunes" || editorTab === "deezer" || editorTab === "archive") {
     pane.innerHTML = `
       <form class="row" id="sForm">
         <input class="grow" type="text" id="sQ" placeholder="Исполнитель или название, например «Земфира Искала»" autocomplete="off">
         ${editorTab === "itunes" ? `<select id="sCountry" style="width:auto">${["US","RU","FI","DE","GB","KZ","UA"].map(c => `<option ${c === (localStorageGet("melodika.country") || "US") ? "selected" : ""}>${c}</option>`).join("")}</select>` : ""}
         <button class="btn gold">Найти</button>
       </form>
-      <p class="hint" style="margin-top:8px">${editorTab === "itunes" ? "Каталог Apple: 30-секундные фрагменты. Страна влияет на набор треков." : "Каталог Deezer: 30-секундные фрагменты. В некоторых странах Deezer недоступен."}</p>
+      <p class="hint" style="margin-top:8px">${editorTab === "itunes" ? "Каталог Apple: 30-секундные фрагменты. Страна влияет на набор треков." : editorTab === "deezer" ? "Каталог Deezer: 30-секундные фрагменты. В некоторых странах Deezer недоступен." : "Полные аудиозаписи из Internet Archive. Показываются материалы с лицензиями CC0, CC BY/SA или public domain; доступность зависит от каталога."}</p>
       <div class="results" id="sRes"></div>`;
     $("#sForm").onsubmit = async e => {
       e.preventDefault();
@@ -1128,13 +1165,13 @@ function renderAddPane(qz) {
       const res = $("#sRes"); res.innerHTML = `<p class="hint">Ищем…</p>`;
       try {
         const items = await SOURCES[editorTab].search(q, country);
-        if (!items.length) { res.innerHTML = `<p class="hint">Ничего не нашлось. Попробуйте написать имя исполнителя иначе или выбрать другую страну.</p>`; return; }
+        if (!items.length) { res.innerHTML = `<p class="hint">${editorTab === "archive" ? "Не найдено подходящих полных записей с поддерживаемой свободной лицензией. Попробуйте другой запрос." : "Ничего не нашлось. Попробуйте написать имя исполнителя иначе или выбрать другую страну."}</p>`; return; }
         res.innerHTML = "";
         items.forEach(t => {
           const div = document.createElement("div");
           div.innerHTML = trackRow(t, `<button class="btn icon" title="Прослушать" data-p>▶</button><button class="btn gold sm" data-add>Добавить</button>`);
           const row = div.firstElementChild;
-          row.querySelector("[data-p]").onclick = ev => previewToggle(t.preview, ev.currentTarget);
+          row.querySelector("[data-p]").onclick = ev => previewToggle(t.preview, ev.currentTarget, 0, editorTab === "archive" ? 0 : 30);
           row.querySelector("[data-add]").onclick = () => { const { preview, ...rest } = t; addQuestion(qz, rest); };
           res.appendChild(row);
         });
@@ -1231,7 +1268,7 @@ function renderQList(qz) {
     if (q.timer) bits.push(`${q.timer} с на ответ`);
     const nOpts = (optionsFor(qz, q) || []).length;
     bits.push(nOpts ? `${nOpts} ${plural(nOpts, "вариант", "варианта", "вариантов")} ответа` : "без вариантов, отвечают вслух");
-    const srcName = { itunes: "Apple", deezer: "Deezer", yandex: "Яндекс", url: "ссылка", file: "файл" }[q.source];
+    const srcName = { itunes: "Apple", deezer: "Deezer", archive: "Internet Archive", yandex: "Яндекс", url: "ссылка", file: "файл" }[q.source];
     const el = document.createElement("div");
     el.className = "qrow" + (q.mat?.status === "explicit" ? " flagged" : "");
     el.innerHTML = `
@@ -1411,7 +1448,7 @@ let previewBtn = null;
 function previewToggle(src, btn, start = 0, len = 0) {
   if (previewBtn) previewBtn.textContent = "▶";
   if (!src || previewBtn === btn && !audio.paused) { stopAudio(); previewBtn = null; return; }
-  playFragment(src, start, len || 30).then(() => { previewBtn = btn; btn.textContent = "■"; })
+  playFragment(src, start, len === 0 ? 0 : (len || 30)).then(() => { previewBtn = btn; btn.textContent = "■"; })
     .catch(err => toast(err.message));
   audio.onpause = () => { if (previewBtn) previewBtn.textContent = "▶"; previewBtn = null; document.body.classList.remove("playing"); };
 }
@@ -1426,7 +1463,7 @@ function playFragment(src, start, len) {
       audio.currentTime = dur && start >= dur - 1 ? 0 : start;
       audio.play().then(() => {
         document.body.classList.add("playing");
-        stopT = setTimeout(stopAudio, len * 1000);
+        if (len > 0) stopT = setTimeout(stopAudio, len * 1000);
         resolve();
       }).catch(() => reject(new Error("Браузер не дал включить звук. Нажмите ещё раз.")));
     };
